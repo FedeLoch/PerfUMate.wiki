@@ -1,169 +1,379 @@
-# 31 bugs in Pharo, found by fuzzing it from the inside
+# Hunting bugs in Pharo with PerfUMate
 
-*Draft. Notes in [brackets] are for you, remove them before publishing.*
+A few weeks ago I presented Ume, Mate, and Shin, and I wondered: "What if I combine them and look for potential bugs in Pharo?"
 
-## Intro
+This idea led to PerfUMate.
 
-[2 short paragraphs]
+## PerfUMate
 
-Pharo is mostly written in Pharo: its compiler, its collections, its serializers and its web stack
-are ordinary Smalltalk code. That makes it a good target for fuzzing from the inside, with tools
-that generate Pharo objects, run Pharo code and watch what happens.
+Each tool does one thing well:
 
-In November 2026 we ran two fuzzing hunts on Pharo 14 as part of Termo. They found 31 bugs that we
-could not find in any tracker: 20 in libraries and the VM, and 11 in the code that copies,
-compares, prints and serializes object graphs. This post explains how the campaigns worked and what
-they found.
+- **Ume** is the fuzzer engine. It keeps mutating inputs and keeps the ones that look promising:
+    - Coverage
+    - Execution time
+    - Method calls
+- **Mate** generates object instances built from a grammar.
+- **Shin** shrinks the potential bugs found until only the part that matters is left.
 
-## The tools
-
-[One paragraph each. Termo is the umbrella; the three tools do the work inside the image.]
-
-Termo is a fuzzing project built around three research tools that started in Pharo:
-
-- **Ume** runs the campaigns. A campaign has seeds, mutators and a property. Ume mutates the
-  seeds, runs every input against the target, and keeps the inputs that make progress, guided by
-  coverage, execution time or the number of method calls.
-- **Mate** generates object graphs from grammars. Instead of bytes, it produces Sets of
-  Dictionaries of Points, valid by construction, so the fuzzer reaches code that only runs on
-  well-formed objects.
-- **Shin** minimizes what Ume finds. It shrank two Microdown crashes from documents of 244 and 372
-  characters to `'|'` and 10 characters.
-
-[Optional: one sentence on Termo bringing the same tools to TypeScript, with a link.]
-
-## How the campaigns worked
-
-Every campaign is a property of a library, written as a small Pharo class: "what NeoJSON reads, it
-writes and reads back equal", "parsing raises only syntax errors", "the JIT answers like the
-interpreter". A bug is an input that breaks the property.
-
-**Hunt 1: libraries and the VM.** 19 campaigns, one per library or VM component. Each ran three
-times for 10 minutes, once per guidance mode (coverage of the library's packages, execution time,
-method calls): 47 runs, 13.3 million executions. Inputs were mostly text (JSON, STON, regexes,
-Markdown, HTTP headers, Smalltalk source), mutated with byte mutators, grammar mutators, and two of
-our own that insert format tokens or try all 256 byte values.
-
-**Hunt 2: object graphs.** The first hunt's Fuel and STON campaigns found nothing: Mate had only one
-small class to learn from. So for the second hunt Mate generated *recipes* for graphs, and a builder
-turned them into real objects through public API only (`add:`, `at:put:`, `Date year:month:day:`).
-The graphs mix every collection kind, Associations, Points, Intervals, dates, strings, symbols, byte
-arrays, every kind of number (NaN and infinities too), shared references and cycles. Five campaigns,
-each with one property:
-
-| Campaign | Property |
-| --- | --- |
-| Fuel | a graph survives serialization with the same meaning, and its hashed collections still find their elements |
-| STON | the same, through `STON toString:` and `STON fromString:` |
-| Copying | `deepCopy` and `veryDeepCopy` keep the meaning; `veryDeepCopy` shares nothing mutable |
-| Equality | `=` never raises, is symmetric, and equal objects have equal hashes |
-| Printing | every object prints, and its `storeString` compiles back to an equal object |
-
-"The same meaning" was checked on a canonical description of the graph, so a Set coming back in a
-different order does not count as a change. 20 runs of 10 minutes, about 428,000 executions.
-
-**Triage.** Every finding was replayed in a fresh image without Ume, minimized with Shin where
-useful, and checked by hand against the code and the trackers. Known bugs (pharo#17277, pharo#17352),
-deprecated methods and harness artifacts were dropped.
-
-## What we found
-
-[Keep the table; pick 3 or 4 highlights to show with code.]
-
-| # | Where | Bug | Kind |
-| ---: | --- | --- | --- |
-| 1 | Cog JIT | comparing a SmallInteger above 2^53 with a Float gives a different answer once the method is jitted | wrong result |
-| 2 | LargeIntegers plugin | `0 bitShift: 64` is a LargePositiveInteger not equal to 0 | wrong result |
-| 3 | Kernel | `LargeNegativeInteger>>asFloat` rounds some values the wrong way | wrong result |
-| 4 | Compiler | malformed radix literals (`16rs`) raise MessageNotUnderstood in the parser | crash |
-| 5 | Compiler | `<primitive: :=` raises MessageNotUnderstood | crash |
-| 6 | Regex | `'::' asRegex` raises SubscriptOutOfBounds | crash |
-| 7 | Regex | `'a{x}' asRegex` raises MessageNotUnderstood | crash |
-| 8 | Regex | `'[[:]]' asRegex` raises MessageNotUnderstood | crash |
-| 9 | Zinc | a Content-Type without a slash raises PrimitiveFailed, also from `ZnRequest readFrom:` | crash |
-| 10 | Zinc | Base64 decoding with more padding than data raises PrimitiveFailed | crash |
-| 11 | Zinc | the UTF-16 decoder honours a byte order mark anywhere in the data | wrong result |
-| 12 | Zinc | the UTF-16 decoder accepts a lead surrogate without a trail surrogate, swallowing the next character | wrong result |
-| 13 | Zinc | the UTF-16 decoder accepts lone trail surrogates | wrong result |
-| 14 | NeoJSON | `1e-2` is read as a Fraction, so the value changes on a write and read | wrong result |
-| 15 | NeoJSON | infinity and NaN are written as Smalltalk code, not JSON | wrong result |
-| 16 | STON | an out-of-range reference raises KeyNotFound | crash |
-| 17 | STON | a zero denominator raises ZeroDivide | crash |
-| 18 | STON | `Time[12]` and similar raise MessageNotUnderstood | crash |
-| 19 | Microdown | a line that is just `|` raises SubscriptOutOfBounds | crash |
-| 20 | Microdown | a list item indented by four spaces followed by another item raises PrimitiveFailed | crash |
-| 21 | Fuel | a Set holding a collection cannot find it after materialization | wrong result |
-| 22 | STON | 16 characters make the reader loop forever | hang |
-| 23 | STON | a Bag holding an Association cannot be read back | crash |
-| 24 | Collections | `deepCopy` of an IdentitySet or IdentityDictionary loses its elements | wrong result |
-| 25 | Collections | an Interval equals an Array with a different hash | wrong result |
-| 26 | Collections | a Set equals an IdentitySet with a different hash | wrong result |
-| 27 | Collections | `#[97] = 'a'` but not `'a' = #[97]` | wrong result |
-| 28 | Collections | a NaN key breaks printing a Dictionary and iterating an OrderedDictionary | crash |
-| 29 | Kernel | the `storeString` of `1 @ -0.0` does not compile | wrong result |
-| 30 | Kernel | the `storeString` of `#+ -> 4` does not compile | wrong result |
-| 31 | Kernel | the `storeString` of symbols like `#¥` does not compile | wrong result |
-
-In short: 14 crashes (a programming error where the library should raise its own error), 16 wrong
-results with no error at all, and one hang. None crashes the VM.
-
-[Highlights, a few lines each:]
-
-**The JIT disagrees with the interpreter (1).** The same method answers `true` twice and then
-`false`, once Cog has compiled it. It is the bug OpenSmalltalk-VM fixed in 2019.
+Wiring the three together in PerfUMate hides all of that behind some simpler abstractions.
+So, given a few object inputs, the code to run, and what you're looking for:
 
 ```smalltalk
-(1 to: 4) collect: [ :i | CmpProbe new gt: 9007199254740993 with: 9007199254740992.0 ].
-"#(true true false false)"
+report := PerfUMate new
+    examples: { order1. order2. order3 };
+    benchmark: [ :order | Checkout new process: order ];
+    lookFor: #slowInputs;
+    budget: 5 minutes;
+    run.
+
+report open.
 ```
 
-**A Set that loses its elements (21).** Fuel rebuilds the outer Set before filling the inner one,
-so the inner Set sits in the slot of an empty Set's hash. Whether it fails depends on identity
-hashes: about half the time.
+In short,
+ - Mate learns the object grammar from the set of examples
+ - Ume searches for inputs that are slow (or that break something, with `lookFor: #errors`)
+ - and Shin shrinks every finding
+
+The report provides the minimized found inputs, a few charts of the search, and Unit tests you can paste into your project so
+the bug never comes back.
+
+It's built mainly for performance bugs, but any property you can check works.
+
+## The pipeline
+
+![PerfUMate pipeline](images/flow.svg)
+
+[The pipeline image from the README; use its full GitHub URL if the article lives elsewhere.]
+
+When you call `run`, PerfUMate goes through five steps. The budget is split between them, so it
+always finishes on time.
+
+**1. Learn what an input looks like (Mate).** Mate infers a grammar from your examples: which
+classes appear, what goes in each instance variable, how big the collections get, which ranges the
+numbers live in. Three examples are a thin basis, so PerfUMate widens the grammar a bit: numbers get
+a range ten times wider, collections can grow up to four times bigger. You can print the grammar,
+edit it, and pass it back if you want to be stricter.
+
+**2. Measure what "normal" is.** It runs your examples and a few freshly generated inputs, and keeps
+the median time. That's the yardstick: when looking for slow inputs, "slow" means *five times slower
+than this median* by default (`slowdown:`).
+
+**3. Search (Ume).** This is where most of the budget goes. Ume starts from your examples and keeps
+mutating them. There are six mutators, from the polite to the rude:
+
+- generate a brand new input from the grammar;
+- change one part of an input through its grammar (three flavours: the part that paid off least so
+  far, a random part, or one that breaks exactly one rule of the grammar);
+- repeat a few elements of a collection many times, which is how you build the "same thing, a
+  thousand times" inputs that make code go quadratic;
+- poke a single string or number: cut it, double it, put `0`, `-1` or `SmallInteger maxVal` in it.
+
+Which mutator to use next isn't random: MOpt, a scheduler from the fuzzing literature, learns which
+mutators pay off for *this* code and picks them more often. And each run is scored by what you asked
+for: execution time (or method calls) for `#slowInputs`; new coverage and new errors for `#errors`.
+The inputs with the best scores go back into the pool to be mutated again.
+
+**4. Confirm.** A fuzzer's records are noisy, so every candidate is run again on its own. A slow input
+is re-timed several times and has to stay above the limit; an error has to happen again, with the
+same error class at the same place. Two inputs that fail the same way are one finding, not two.
+
+**5. Shrink (Shin).** Each confirmed finding is minimized while it keeps failing the same way: Shin's
+delta debugging over every collection and every string, numbers pushed towards `0`, `1` or `-1`.
+If the original input respected the grammar, the small one does too, so you don't end up with a
+"bug" that only exists in an impossible object. And if a shrunk slow input stops being slow when
+measured again, you get the original instead.
+
+What comes out is a `PerfUMateReport`: each finding with its original and minimized input, charts of
+the search, the full trace of runs, and an SUnit test per finding that fails today and passes once
+the bug is fixed. `report saveTo: 'out'` writes all of it as files (HTML, PNG charts, tests, a CSV
+trace), and `PerfUMateReport fromFolder:name:` loads it back later.
+
+## Pharo hunting EP 1
+
+The idea for PerfUMate came from hunting bugs ( performance bottlenecks, unexpected behavior, or crashes ).
+In this hunt, I explored the compiler, Pharo collections, STON, Zinc, and the JIT.
+The result? Two sessions and a list of **31 potential bugs**.
+
+[The hunt ran with Ume, Mate and Shin wired by hand, before PerfUMate existed. The campaigns below
+are written the way they look in PerfUMate today.]
+
+### What a campaign looks like
+
+Before any fuzzing, I had to answer one question per library: *what should always be true?* That's
+the whole trick. A fuzzer is great at finding inputs, but it only knows something is wrong if you
+tell it what "right" means. Here's the NeoJSON campaign:
 
 ```smalltalk
+MyHuntCampaigns class >> neojson [
+    <perfumate>
+    ^ PerfUMate new
+        examples: #( '{"a":[1,2.5e10,-3,{"b":null,"c":true}]}' '[]' '"\u0000\t"' );
+        benchmark: [ :json | MyHuntCampaigns checkNeoJSON: json ];
+        lookFor: #errors;
+        instrument: { 'Neo-JSON-Core' }
+]
+
+MyHuntCampaigns class >> checkNeoJSON: aString [
+    | value |
+    value := [ NeoJSONReader fromString: aString ]
+        on: NeoJSONParseError do: [ :error | ^ self ].    "rejecting garbage is fine"
+    (NeoJSONReader fromString: (NeoJSONWriter toString: value)) = value
+        ifFalse: [ PerfUMateBrokenInvariant signal: 'round trip changes the value' ]
+]
+```
+
+The rule hidden in the check: if NeoJSON rejects garbage with its own `NeoJSONParseError`, it's doing
+its job. But a `MessageNotUnderstood`, a `SubscriptOutOfBounds` or a `ZeroDivide` is never a valid
+answer to bad input, and neither is a value that changes on the way back. Those are findings.
+
+The other campaigns follow the same pattern with a different property:
+
+| Campaigns | Inputs | The property, roughly |
+| --- | --- | --- |
+| NeoJSON, NeoCSV, STON, Fuel | text | what you write, you read back equal |
+| Compiler, number parsing, regex, Microdown | text | anything goes in, nothing but a syntax error comes out |
+| Zinc: URLs, MIME types, encoders | text, bytes | parse, print, parse again: same thing |
+| Fuel, STON | object graphs | a graph comes back with the same meaning, and its Sets still find their elements |
+| Copying | object graphs | `deepCopy` and `veryDeepCopy` keep the meaning |
+| Equality | object graphs | `=` is symmetric, and equal objects have equal hashes |
+| Printing | object graphs | everything prints, and its `storeString` compiles back to an equal object |
+
+The object graph campaigns came in a second round. In the first one, Fuel and STON found nothing:
+Mate had only one small class to learn from, so it kept generating the same boring shapes. For the
+second, the examples were graphs mixing every collection kind, Associations, Points, Intervals,
+symbols, byte arrays, NaN and signed zeros, like this one:
+
+```smalltalk
+PerfUMateGraphBox
+    first: (Set withAll: { Set withAll: #(1 2 3). OrderedCollection withAll: #(4 5) })
+    second: (IdentitySet withAll: { 'k' copy. #s. 3 })
+    third: (Bag withAll: { 1 -> 2. 1 -> 2. #a -> 'b' })
+```
+
+That changed everything: the same serializers gave three bugs.
+
+## Some findings
+
+Here are some of my favourites, each with its minimal reproduction. All of them still reproduce in a
+fresh Pharo 13.1 image. [And Pharo 14, where the hunt ran.]
+
+### Microdown: one character
+
+Ume found a 244-character Markdown document that broke Microdown. Shin shrank it to this:
+
+```smalltalk
+Microdown parse: '|'.
+"SubscriptOutOfBounds: 1 in an OrderedCollection()"
+```
+
+A line with just a pipe opens a table, and closing a table starts with `rows first`. No rows, no
+first. Its sibling came from a 372-character document:
+
+```smalltalk
+Microdown parse: (String cr join: #( '-    i' '- e' )).
+"PrimitiveFailed: primitive #basicNew: in ByteString class failed"
+```
+
+A list item indented by four spaces, then another item: the parser copies from the previous item's
+indentation, which is past the end of the new line.
+
+### Regex: three ways to say "oops"
+
+All three should be a `RegexSyntaxError`:
+
+```smalltalk
+'::' asRegex.      "SubscriptOutOfBounds: an empty :selector: predicate"
+'a{x}' asRegex.    "MessageNotUnderstood: receiver of #- is nil, the bound is not a number"
+'[[:]]' asRegex.   "MessageNotUnderstood: receiver of #asInteger is nil, reads past the end"
+```
+
+Fun detail: `':a'`, `'a{2,1}'` and `'a{'` are all rejected properly. The fuzzer found exactly the
+three shapes nobody tried.
+
+### Zinc: a header without a slash
+
+```smalltalk
+ZnMimeType fromString: 'text'.
+"PrimitiveFailed: primitive #basicNew: in ByteString class failed"
+```
+
+`copyFrom: main size + 2 to: ...` asks for a string of negative size. The same thing happens when an
+HTTP request arrives with `Content-Type: text`, so it's reachable from the network. Base64 has the
+same shape:
+
+```smalltalk
+ZnBase64Encoder new decode: '=='.     "PrimitiveFailed"
+```
+
+### NeoJSON: numbers that change on the way back
+
+```smalltalk
+NeoJSONReader fromString: '1e-2'.     "(1/100), a Fraction"
+NeoJSONReader fromString: '1.0e-2'.   "0.01"
+```
+
+A number with a negative exponent but no decimal point becomes a Fraction. Write it back and it comes
+out as a float, so `[1e-7]` doesn't survive a round trip. And on the writing side:
+
+```smalltalk
+NeoJSONWriter toString: Float nan.    "'Float nan'"
+```
+
+That's Smalltalk, not JSON. NeoJSON itself can't read it back.
+
+### STON: a Bag that can't come home
+
+```smalltalk
+STON fromString: (STON toString: (Bag with: 1 -> 2)).
+"MessageNotUnderstood: Association >> #adaptToNumber:andSend:"
+```
+
+STON writes that Bag as `Bag{1:2:1}`, and there's no way to tell the element `1->2` from the count
+`2:1`. Malformed STON also escapes as programming errors instead of `STONReaderError`:
+
+```smalltalk
+STON fromString: '1/0'.         "ZeroDivide"
+STON fromString: 'Time[12]'.    "MessageNotUnderstood: SmallInteger >> #readStream"
+STON fromString: '[[1],@21]'.   "KeyNotFound: key 21"
+```
+
+### Fuel: a Set that loses its element
+
+```smalltalk
+| copy |
 copy := FLMaterializer materializeFromByteArray:
     (FLSerializer serializeToByteArray: (Set with: (Set withAll: #(1 2 3)))).
 copy includes: copy anyOne.     "false"
 ```
 
-**Equality that is not symmetric (27).**
+A Set that can't find its own element. And not always: run it 100 times and it fails about half of
+them (51 in my last try), depending on identity hashes. It looks like the outer Set is rebuilt before
+the inner one is filled in, so the inner Set sits in the slot of an *empty* Set's hash. That's the
+kind of bug that costs someone a whole afternoon.
+
+### deepCopy: same story, no serializer needed
 
 ```smalltalk
-#[97] = 'a'.     "true"
-'a' = #[97].     "false"
+| set copy |
+set := IdentitySet with: 'k' copy.
+copy := set deepCopy.
+copy includes: copy anyOne.     "false"
 ```
 
-**Shin at work (19).** Ume found a 244-character Markdown document that crashed Microdown; Shin
-reduced it to one character.
+`deepCopy` copies the elements (new objects, new identity hashes) but keeps the old hash table.
+`veryDeepCopy` rehashes and works.
+
+### Equality: it depends on who asks
 
 ```smalltalk
-Microdown parse: '|'.     "SubscriptOutOfBounds"
+#[97] = 'a'.                                            "true"
+'a' = #[97].                                            "false"
+
+(1 to: 3) = #(1 2 3).                                   "true"
+(1 to: 3) hash = #(1 2 3) hash.                         "false"
+(Set withAll: #(1 2)) = (IdentitySet withAll: #(1 2)).  "true, with different hashes"
 ```
 
-[Do not show the input of bug 22 until the STON maintainer has a fix: describe it only.]
+The first one breaks symmetry. The others break the rule every hashed collection relies on: equal
+objects must have equal hashes. Put `#(1 2 3)` in a Set and ask it for `(1 to: 3)`: not found.
 
-## What we learned
+### storeString: code that doesn't compile
 
-[3 or 4 points, one short paragraph each]
+```smalltalk
+(#+ -> 4) storeString.      "'(#+->4)': #+-> is read as one symbol"
+(1 @ -0.0) storeString.     "'((1@-0.0))': read as the binary selector #@-"
+```
 
-- **Generating objects, not bytes, is what found the second half.** The first hunt's Fuel and STON
-  campaigns found nothing; with graphs built from every collection kind, the same libraries gave 3
-  bugs.
-- **Properties beat crash detection.** 16 of the 31 bugs raise no error at all. Only a property
-  ("reads back equal", "equal objects have equal hashes") shows them.
-- **The guide matters.** [If you have it: which guidance mode found which bugs.]
-- **Minimization makes a report readable.** Every bug above fits in one or two lines because Shin
-  shrank the input first.
+`storeString` promises Smalltalk code that rebuilds the object. Here the code doesn't even parse the
+way it was meant to.
 
-## What's next
+## All 31
 
-[Status of the reports; link to the issues once filed.]
+Every candidate was replayed in a fresh image without the fuzzer, shrunk, and checked by hand against
+the code and the issue trackers. Known bugs and things that are like that on purpose were dropped.
+What survived:
 
-Every bug has a draft issue with its cause, a suggested fix and the configuration that found it,
-and we are sending them to the Pharo, VM, Zinc, NeoJSON, STON, Fuel and Microdown projects. Several
-fixes are one or two lines.
+| Where | Bugs | Crashes | Wrong answers | Hangs |
+| --- | ---: | ---: | ---: | ---: |
+| Kernel (`asFloat`, `storeString`) | 4 | | 4 | |
+| Compiler | 2 | 2 | | |
+| Regex | 3 | 3 | | |
+| Zinc | 5 | 2 | 3 | |
+| NeoJSON | 2 | | 2 | |
+| STON | 5 | 4 | | 1 |
+| Fuel | 1 | | 1 | |
+| Collections | 5 | 1 | 4 | |
+| Microdown | 2 | 2 | | |
+| VM | 2 | | 2 | |
+| **Total** | **31** | **14** | **16** | **1** |
 
-We also wrapped Ume, Mate and Shin behind one API, PerfUMate, so a campaign is a few lines instead
-of a set of classes. Rewritten with it, the hunt 2 campaigns found 8 of the 11 graph bugs again in 3
-minutes each. [Link to PerfUMate.]
+"Crash" means the library raises a programming error where it should raise its own; "wrong" means it
+quietly answers something wrong.
+
+<details>
+<summary>The 31, one line each</summary>
+
+| # | Where | What | Kind |
+| ---: | --- | --- | --- |
+| 1 | Kernel | `LargeNegativeInteger>>asFloat` rounds the wrong way | wrong |
+| 2 | Compiler | malformed radix literals (`16rs`) | crash |
+| 3 | Compiler | `<primitive: :=` | crash |
+| 4 | Regex | `'::' asRegex` | crash |
+| 5 | Regex | `'a{x}' asRegex` | crash |
+| 6 | Regex | `'[[:]]' asRegex` | crash |
+| 7 | Zinc | Content-Type without a slash, also from `ZnRequest readFrom:` | crash |
+| 8 | Zinc | Base64 with more padding than data | crash |
+| 9 | Zinc | UTF-16: byte order mark honoured anywhere | wrong |
+| 10 | Zinc | UTF-16: lead surrogate swallows the next character | wrong |
+| 11 | Zinc | UTF-16: lone trail surrogates accepted | wrong |
+| 12 | NeoJSON | `1e-2` read as a Fraction | wrong |
+| 13 | NeoJSON | infinity and NaN written as Smalltalk code | wrong |
+| 14 | STON | out-of-range reference | crash |
+| 15 | STON | zero denominator | crash |
+| 16 | STON | `Time[12]` and friends | crash |
+| 17 | STON | 16 characters make the reader loop forever | hang |
+| 18 | STON | a Bag holding an Association can't be read back | crash |
+| 19 | Microdown | a line that is just `|` | crash |
+| 20 | Microdown | list item indented by four spaces | crash |
+| 21 | Fuel | a Set holding a collection loses it | wrong |
+| 22 | Collections | `deepCopy` of IdentitySet and IdentityDictionary | wrong |
+| 23 | Collections | Interval = Array, different hashes | wrong |
+| 24 | Collections | Set = IdentitySet, different hashes | wrong |
+| 25 | Collections | ByteArray = String, but not the other way | wrong |
+| 26 | Collections | NaN key breaks Dictionary printing | crash |
+| 27 | Kernel | `storeString` of `1 @ -0.0` | wrong |
+| 28 | Kernel | `storeString` of `#+ -> 4` | wrong |
+| 29 | Kernel | `storeString` of symbols like `#¥` | wrong |
+| 30 | VM | JIT comparison of large integers with floats | wrong |
+| 31 | VM | `0 bitShift: 64` | wrong |
+
+</details>
+
+[Bug 17 (the STON hang): keep its input out until the STON maintainer has a fix.]
+
+## A few things I took home
+
+**Generate objects, not just bytes.** Same libraries, same fuzzer. The only change between "nothing"
+and three serializer bugs was giving Mate richer graphs.
+
+**Half the bugs don't crash.** 16 of the 31 answer something wrong with a smile. No fuzzer sees those
+unless you tell it what "right" means. Writing the property is the real work.
+
+**Small inputs or it didn't happen.** Nobody reads a 372-character reproducer. Every bug above fits in
+a line or two because Shin went first.
+
+## What now
+
+Every bug has a draft issue with the cause, a fix idea and the exact campaign that found it, and
+they're on their way to Pharo, Zinc, NeoJSON, STON, Fuel, Microdown and the VM. A few of the fixes are
+one line. [Links to the issues once they're filed.]
+
+And the campaigns are still around. The object graph ones live in `PerfUMateCampaigns` (`ston`,
+`fuel`, `copying`, `equality`, `printing`), and PerfUMate's own GitHub Action runs them every night.
+In 3 minutes each, they find 8 of the 11 graph bugs again. The three they miss tell you where
+PerfUMate still has to grow: Mate builds trees, so no cycles (the STON hang); the examples have no
+dictionaries (the NaN keys); and the `1 @ -0.0` Point gets generated, but another failure in the same
+inputs is reported first. [Link to PerfUMate.]
+
+That's EP 1. If you know a corner of Pharo that deserves a hunt, tell me: I'm curious what's hiding
+in there.
